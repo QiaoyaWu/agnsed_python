@@ -1,0 +1,5 @@
+__pycache__/
+.DS_Store
+.ipynb_checkpoints/
+# example model pickles (large; regenerate with example.ipynb)
+example_seds/
