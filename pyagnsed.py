@@ -9,6 +9,7 @@ from astropy import units as u
 from astropy import constants as const
 from astropy.modeling.models import BlackBody
 from scipy import integrate
+from scipy.integrate import Radau
 from scipy import interpolate
 import scipy.optimize as opt
 from scipy.interpolate import UnivariateSpline
@@ -99,6 +100,15 @@ class agnsed:
             raise ValueError(f"Method {method} not recognized. Choose from 'KD18', 'KD19', or 'Slim'.")
         #self.if_slimdisk = if_slimdisk
 
+        if self.method=='Slim':
+            self.solv_slim_args = solv_slim_args if solv_slim_args is not None else {}
+            min_logmdot = self.solv_slim_args.get('min_logmdot', -0.5)
+            if (self.logmdot < min_logmdot - 1e-9) and ('load_file' not in self.solv_slim_args):
+                # the slim-disk correction is negligible at low accretion rates (and the sonic point is then an
+                # extremely narrow, near-ISCO feature): use the standard thin disk instead
+                print(f"logmdot={self.logmdot} < {min_logmdot}: slim-disk solution not needed, using the thin-disk (KD18) model.")
+                self.method = 'KD18'
+
         if self.method=='KD19': #(self.if_slimdisk == True):
             # Eq1 in Kubota & Done2019
             r_horizon = 1+np.sqrt(1-a_spin*a_spin)
@@ -137,10 +147,6 @@ class agnsed:
                 else:
                     self.r_crit = None
         elif self.method=='Slim': 
-            if solv_slim_args is not None:
-                self.solv_slim_args = solv_slim_args
-            else:
-                self.solv_slim_args = {}
             self.r_in = 3
             if 'load_file' in self.solv_slim_args:
                 file_path = self.solv_slim_args['load_file']
@@ -181,7 +187,11 @@ class agnsed:
                                  'r_isco < r_hot < r_warm < r_sg")
                 
         if if_qsosed:
-            self.hmax_hot = min(100.0, self.r_hot)
+            if if_trans_ADAF == True:
+                self.hmax_hot = 100.
+                self.r_hot = 200
+            else:
+                self.hmax_hot = min(100.0, self.r_hot)
         else:
             if hmax_hot > self.r_hot:
                 if verbose: print(f"Hot corona height must be smaller than the hot corona radius. set: hmax_hot = {hmax_hot}, r_hot = {self.r_hot}")
@@ -189,7 +199,8 @@ class agnsed:
             else:
                 self.hmax_hot = hmax_hot
         
-        self.L_corona_seed = self._compute_L_corona_seed(self.r_hot, self.r_sg)  
+        #self.L_corona_seed = self._compute_L_corona_seed(self.r_hot, self.r_sg)  
+        self.L_corona_seed = self._compute_L_corona_seed(self.r_hot, 10**self.logr_out)
 
         if if_qsosed:
             if if_trans_ADAF:
@@ -228,8 +239,7 @@ class agnsed:
         Calculating innermost stable circular orbit for a spinning
         black hole. Follows Page and Thorne (1974). Note, in the litterature
         this is also reffered to as r_ms, for marginally stable orbit.
-        We will stick to r_isco throughout!
-
+        We will stick to r_isco throughout
         """
 
         Z1 = 1 + (1 - a_spin**2)**(1/3) * (
@@ -245,11 +255,9 @@ class agnsed:
     def _compute_r_selfGravity(self, MBH, mdot):
         """
         Calcultes the self gravity radius according to Laor & Netzer 1989
-        
+        See Laor & Netzer 1989 for more details on constraining this parameter
         NOTE: Assuming that alpha=0.1 
-
         """
-        #See Laor & Netzer 1989 for more details on constraining this parameter
         m9 = MBH/1e9
         r_sg = 2150 * m9**(-2/9.) * mdot**(4/9.) * self.alpha**(2/9.)
         self.r_sg = r_sg
@@ -270,7 +278,7 @@ class agnsed:
         """
         Calculates the accretion efficiency eta, s.t L_bol = eta Mdot c^2
         Using the GR case, where eta = 1 - sqrt(1 - 2/(3 r_isco)) 
-            Taken from: The Physcis and Evolution of Active Galactic Nuceli,
+        Taken from: The Physcis and Evolution of Active Galactic Nuceli,
             H. Netzer, 2013, p.38
         """
         eta = 1 - np.sqrt(1 - 2/(3*r_isco))
@@ -603,9 +611,25 @@ class agnsed:
                            * (1 - self.reflection_albedo) \
                            * (1 + (self.r_hot/radius)**2)**(-3./2.)
         return flux_reprocessed
+    
+    def _reprocessed_luminosity(self):
+        """
+        Luminosity of hot-corona emission that is absorbed by the disc (r_hot < r < r_out) and
+        re-emitted thermally (the flux added in _compute_reprocessed_flux_r).
+        """
+        if (not self.if_reprocessing) or (not self._has_hot_corona()):
+            return 0. * u.erg / u.s
+        r_out = 10**self.logr_out
+        if r_out <= self.r_hot:
+            return 0. * u.erg / u.s
+        constant = 4 * np.pi * self.Rg ** 2
+        integral = integrate.quad(lambda r: r * self._compute_reprocessed_flux_r(r).to(u.erg / u.s / u.cm**2).value,
+                                  self.r_hot, r_out)[0]
+        return (constant * integral * u.erg / u.s / u.cm**2).to(u.erg / u.s)
+
 
     """
-    Compute the disk component using the Novikov-Thorne model
+    Compute the underlying disk using the Novikov-Thorne model or slim disk model
     """
 
     def _compute_disk_NT_relparams(self, radius):
@@ -653,6 +677,7 @@ class agnsed:
         r : float
             disk radius in Rg.
         """
+        radius = np.maximum(radius, self.r_isco)   # zero-torque NT: no dissipation inside the ISCO (F_NT(r_isco) = 0); avoids NaN for r_in < r_isco (KD19, mdot >~ 35)
         NT_constant = (3*const.G * self.MBH * self.mdot * self.Mdot_edd) / (
             8 * np.pi * const.sigma_sb * (radius * self.Rg)**3)
         
@@ -709,20 +734,18 @@ class agnsed:
         I_N = 16./35.
         I_Np1 = 128./315.
 
-        a2, a3, a4, a5, a6 = 0.2, 0.3, 0.6, 1.0, 0.875
-        b21 = 0.2
-        b31, b32 = 0.075, 0.225
-        b41, b42, b43 = 0.3, -0.9, 1.2
-        b51, b52, b53, b54 = -11.0/54.0, 2.5, -70.0/27.0, 35.0/27.0
-        b61, b62, b63, b64, b65 = 1631.0/55296.0, 175.0/512.0, 575.0/13824.0, 44275.0/110592.0, 253.0/4096.0
+        tc_solver = self.solv_slim_args.get('tc_solver', 'newton')
 
-        c1, c2, c3, c4, c5, c6 = 37.0/378.0, 0.0, 250.0/621.0, 125.0/594.0, 0.0, 512.0/1771.0
-        dc1 = c1 - 2825.0/27648.0
-        dc2 = 0.0
-        dc3 = c3 - 18575.0/48384.0
-        dc4 = c4 - 13525.0/55296.0
-        dc5 = -277.0/14336.0
-        dc6 = c6 - 0.25
+        def _solve_Tc(rho, pressure):
+            # root of const1*rho*T + const2*T^4 = pressure (gas + radiation pressure); f(T) is monotonic and convex, so
+            # Newton started to the right of the root converges monotonically (to machine precision, unlike fsolve).
+            T = min((pressure/const2)**0.25, pressure/(const1*rho))
+            for _ in range(100):
+                dT = (const1*rho*T + const2*T**4 - pressure) / (const1*rho + 4.0*const2*T**3)
+                T -= dT
+                if abs(dT) <= 1e-14*T:
+                    break
+            return T
 
         @njit
         def _compute_SSD_quant(r, Rg):
@@ -744,7 +767,10 @@ class agnsed:
             height = np.sqrt((2*N+3) * Wtp/Sigma)/OmgK
             rho = Sigma / (2 * height * I_N) * (Mdot_edd/c/Rg**2)
             pressure = Wtp / (2 * height * I_Np1) * (Mdot_edd*c/Rg**2)
-            Tc = float(opt.fsolve(lambda T: const1*rho*T + const2*T**4 - pressure, 3e5))
+            if tc_solver == 'fsolve':
+                Tc = float(opt.fsolve(lambda T: const1*rho*T + const2*T**4 - pressure, 3e5))
+            else:
+                Tc = _solve_Tc(rho, pressure)
             Wgp = Sigma * const1 * Tc / c**2
             #2 * I_Np1 * height * pressure / (Mdot_edd*c/Rg**2)
             Wrp = max(Wtp - Wgp, 0.)
@@ -808,301 +834,489 @@ class agnsed:
             #print(a11, a12, a21, a22, c1, c2)
             return [df1, df2]
 
-        def _RK4_N3(x, y, dydx, hstep, ellin):
-            # RK-step1
-            k1 = hstep * np.array(dydx)
+        def _critical_terms(r, Wtp, Sigma, ellin):
+            OmgK, ellK, height, Wgp, Wrp, Tc, rho, beta, \
+                gam1, gam3, kappa, Qrad, Teff, tau, ell, vr, aleff, factor = _compute_quantities_N3(r, Wtp, Sigma, ellin, Rg)
+            dOmgK = -(3*r-2)/(2*r*(r-2))
 
-            # RK-step2
-            x2 = x + a2 * hstep
-            y2 = y + b21 * k1
-            dydx2 = _compute_derivatives_N3(np.exp(x2), np.exp(y2[0]), np.exp(y2[1]), ellin)
-            k2 = hstep * np.array(dydx2)
+            a11 = Wtp/Sigma
+            a12 = -(mdot/(2.0*np.pi*r*Sigma))**2
+            c1 = (ell**2 - ellK**2)/r**3.0 - (Wtp/Sigma)*dOmgK \
+                + mdot*mdot/(4.0*np.pi**2*r**3.0 * Sigma**2)
 
-            # RK-step3
-            x3 = x + a3 * hstep
-            y3 = y + b31 * k1 + b32 * k2
-            dydx3 = _compute_derivatives_N3(np.exp(x3), np.exp(y3[0]), np.exp(y3[1]), ellin)
-            k3 = hstep * np.array(dydx3)
+            a21 = ((gam1+1.0)/2.0/(gam3-1.0)) * mdot*Wtp/Sigma \
+                - (2.0*np.pi*aleff*r*Wtp)**2.0/mdot
+            a22 = - ((3.0*gam1-1.0)/2.0/(gam3-1.0)) * mdot*Wtp/Sigma
 
-            # RK-step4
-            x4 = x + a4 * hstep
-            y4 = y + b41 * k1 + b42 * k2 + b43 * k3
-            dydx4 = _compute_derivatives_N3(np.exp(x4), np.exp(y4[0]), np.exp(y4[1]), ellin)
-            k4 = hstep * np.array(dydx4)
+            temp1 = -(2.0*np.pi*aleff*Wtp*r*r) * 2.0*ellin/r**3.0 + 2.0*np.pi*r*Qrad
+            temp2 = ((gam1-1.0)/(gam3-1.0))*mdot*Wtp/Sigma
+            c2 = temp1 + temp2*dOmgK
 
-            # RK-step5
-            x5 = x + a5 * hstep
-            y5 = y + b51 * k1 + b52 * k2 + b53 * k3 + b54 * k4
-            dydx5 = _compute_derivatives_N3(np.exp(x5), np.exp(y5[0]), np.exp(y5[1]), ellin)
-            k5 = hstep * np.array(dydx5)
+            den = a11*a22 - a12*a21
+            N1 = a22*c1 - a12*c2
+            N2 = a11*c2 - a21*c1
+            scale = abs(a11*a22) + abs(a12*a21)
+            return -den/scale, -r*N1/scale, -r*N2/scale
 
-            # RK-step6
-            x6 = x + a6 * hstep
-            y6 = y + b61 * k1 + b62 * k2 + b63 * k3 + b64 * k4 + b65 * k5
-            dydx6 = _compute_derivatives_N3(np.exp(x6), np.exp(y6[0]), np.exp(y6[1]), ellin)
-            k6 = hstep * np.array(dydx6)
+        def _rhs(x, y, ellin):
+            D, G1, G2 = _critical_terms(np.exp(x), np.exp(y[0]), np.exp(y[1]), ellin)
+            return np.array([G1/D, G2/D]), D
 
-            y_new = c1 * k1 + c3 * k3 + c4 * k4 + c6 * k6
-            y_err = dc1 * k1 + dc3 * k3 + dc4 * k4 + dc5*k5 + dc6 * k6
-            return y_new, y_err
-
-        def crossonic(ii, step, r_int_arr, Wtp_int_arr, Sigma_int_arr):
-            #ii_right = ii - 1
-            #ii_left = ii + 1
-            
-            ii_right = ii - 2
-            ii_left = ii 
-
-            x_right = np.log(r_int_arr[ii_right:ii_left])
-            y0_right = np.log(np.array(Wtp_int_arr[ii_right:ii_left]))
-            y1_right = np.log(np.array(Sigma_int_arr[ii_right:ii_left]))
-            
-            r_new = r_int_arr[ii] * np.exp(step)
-            x_new = np.log(r_new)
-
-            sonic_interp = self.solv_slim_args.get('sonic_interp', 'linear')
-            if sonic_interp == 'polint' and len(x_right) >= 3:
-                y0_new = polint(x_right, y0_right, x_new)
-                y1_new = polint(x_right, y1_right, x_new)
-            else:
-                y0_coeff = np.polyfit(x_right, y0_right, 1)
-                y0_new = np.polyval(y0_coeff, x_new)
-                y1_coeff = np.polyfit(x_right, y1_right, 1)
-                y1_new = np.polyval(y1_coeff, x_new)
-            
-            max_log_jump = self.solv_slim_args.get('sonic_max_log_jump', 2.0)
-            y0_new = y0_right[-1] + np.clip(y0_new - y0_right[-1], -max_log_jump, max_log_jump)
-            y1_new = y1_right[-1] + np.clip(y1_new - y1_right[-1], -max_log_jump, max_log_jump)
-            
-            Wtp = np.exp(y0_new)
-            Sigma = np.exp(y1_new)
-            return r_new, Wtp, Sigma
-        
-        def polint(xarr, yarr, x):
-            n = len(xarr)
-            if (len(yarr) != n) or n == 0:
-                raise ValueError("length error!")
-            
-            carr, darr = yarr.copy(), yarr.copy()
-            ind_closest_x = np.argmin(abs(xarr-x))
-            y = yarr[ind_closest_x]
-            ns = ind_closest_x
-
-            for m in range(1, n):
-                for i in range(n-m):
-                    ho = xarr[i] - x
-                    hp = carr[i+m] - x
-                    w = carr[i+1] - darr[i]
-                    den = ho - hp
-                    if den == 0:
-                        raise ValueError('failure in polint')
-                    den = w/den
-                    darr[i] = hp*den
-                    carr[i] = ho*den
-                if 2*ns < (n-m):
-                    dy = carr[ns]
-                else:
-                    dy = darr[ns-1]
-                    ns = ns-1
-                y = y + dy
-            return y
-
-        r_range = [1e4, 3]
-        ellin_range = self.solv_slim_args.get('ellin_range', [3.5, 3.9])
-        sonic_step = self.solv_slim_args.get('sonic_step', -5e-2)
-        drstep_range = self.solv_slim_args.get('drstep_range', [1e-12, 1e-4])
-        shoot_max_iter = self.solv_slim_args.get('shoot_max_iter', 10)
-        sonic_ddf_threshold = self.solv_slim_args.get('sonic_ddf_threshold', 1.0e-1)
-
-        Sigma0, T0, Wtp0 = _compute_SSD_quant(r_range[0], Rg)
-        quant0 = _compute_quantities_N3(r_range[0], Wtp0, Sigma0, np.mean(ellin_range), Rg)
-
-        if self.verbose:
-            print('Initial Sigma0, T0, Wtp0 = ', Sigma0, T0, Wtp0)
-            print('ell/ellK=', quant0[14]/quant0[1], 'height/r=', quant0[2])
-            print('Tc=', quant0[5], 'rho=', quant0[6], 'beta=', quant0[7], 'kappa=', quant0[10], 'tau=', quant0[13])
-        #raise ValueError('Break point')
-    
-        flag_transonic = False
-        n_transonic = 0
-        while not flag_transonic:
-            # boundary condition
-            ellin = np.mean(ellin_range)
-            
-            # initialization
-            r, Wtp, Sigma = r_range[0], Wtp0, Sigma0
-            
-            if self.verbose:
-                print('ellin = ', ellin, f'[{ellin_range[0]}, {ellin_range[1]}]')
-
-            r_int_arr = []
-            Sigma_int_arr = []
-            Wtp_int_arr = []
-            dydx_int_arr = []
-
-            height_int_arr = []
-            vr_int_arr = []
-            Tc_int_arr = []
-            rho_int_arr = []
-            Teff_int_arr = []
-            OmgK_int_arr = []
-            Omg_int_arr = []
-            vr2cs_int_arr = []
-
-            hstep = - drstep_range[0]
-            ii = 0
-            transonic_failed = False
-            prev_vr2cs = None
-            while r > r_range[1]:
-                # r, Wtp, Sigma are from the last step
-                if (not np.isfinite(Wtp)) or (not np.isfinite(Sigma)) or Wtp <= 0.0 or Sigma <= 0.0:
-                    if flag_transonic:
-                        transonic_failed = True
-                        if self.verbose:
-                            print("   invalid Wtp/Sigma after sonic point", r)
+        def _integrate(x0, y0, ellin, x1, tol, hmax, h0, d_stop=None, subsonic=True, sample_dx=None):
+            y0 = np.array(y0, dtype=float)
+            solver = Radau(lambda x, y: _rhs(x, y, ellin)[0], x0, y0, x1, rtol=tol, atol=1e-2*tol,
+                           max_step=hmax, first_step=h0)
+            xs, ys, Ds = [x0], [y0.copy()], [_rhs(x0, y0, ellin)[1]]
+            status = 'end'
+            dmin_run = np.inf
+            if d_stop is not None:
+                dmin_run = Ds[0]
+            while solver.status == 'running':
+                try:
+                    solver.step()
+                except Exception:
+                    status = 'fail'
+                    break
+                if solver.status == 'failed' or len(xs) > max_steps:
+                    status = 'fail'
+                    break
+                D0 = _rhs(solver.t, solver.y, ellin)[1]
+                if subsonic and (not np.isfinite(D0) or D0 <= 0.0):
+                    status = 'crit'
+                    break
+                if sample_dx is not None and abs(solver.t - xs[-1]) > sample_dx:
+                    dense = solver.dense_output()
+                    n_sub = int(np.ceil(abs(solver.t - xs[-1]) / sample_dx))
+                    for xi in np.linspace(xs[-1], solver.t, n_sub + 1)[1:-1]:
+                        yi = dense(xi)
+                        xs.append(xi); ys.append(yi); Ds.append(_rhs(xi, yi, ellin)[1])
+                xs.append(solver.t); ys.append(solver.y.copy()); Ds.append(D0)
+                if d_stop is not None:
+                    if D0 < d_stop:
+                        status = 'crit'
                         break
-                    raise ValueError("Wtp or Sigma has nan value. Last step: \n" + \
-                        f" r={r_int_arr[-2:]}, Wtp={Wtp_int_arr[-2:]}, Sigma={Sigma_int_arr[-2:]}, "+ \
-                        f"dydx = {dydx_int_arr[-2:]}, Tc={Tc_int_arr[-2:]}, rho={rho_int_arr[-2:]}")
-                
-                x = np.log(r)
-                y = np.log(np.array([Wtp, Sigma]))
+                    dmin_run = min(dmin_run, D0)
+                    if D0 > 3.0*dmin_run and dmin_run < 0.5:
+                        status = 'rebound'
+                        break
+            return status, np.array(xs), np.array(ys).reshape(-1, 2), np.array(Ds)
 
+        def _critical_point_y(x, ellin, y_guess):
+            def res(y):
+                D, G1, G2 = _critical_terms(np.exp(x), np.exp(y[0]), np.exp(y[1]), ellin)
+                return [D, G1 if abs(G1) >= abs(G2) else G2]
+            sol = opt.root(res, y_guess, method='hybr', tol=1e-13)
+            return sol.x
+
+        def _critical_slopes(x, y, ellin, s_hint=None):
+            h = 1e-5
+            J = np.zeros((3, 3))                     # rows: D, G1, G2; columns: d/dx, d/dy1, d/dy2
+            p0 = np.array([x, y[0], y[1]])
+            for j in range(3):
+                dp = np.zeros(3); dp[j] = h
+                fp = np.array(_critical_terms(np.exp(p0[0]+dp[0]), np.exp(p0[1]+dp[1]), np.exp(p0[2]+dp[2]), ellin))
+                fm = np.array(_critical_terms(np.exp(p0[0]-dp[0]), np.exp(p0[1]-dp[1]), np.exp(p0[2]-dp[2]), ellin))
+                J[:, j] = (fp - fm) / (2*h)
+            J00, Jd, g0, Gm = J[0, 0], J[0, 1:], J[1:, 0], J[1:, 1:]
+
+            def cubic(u):
+                A = Gm - u*np.eye(2)
+                adj = np.array([[A[1, 1], -A[0, 1]], [-A[1, 0], A[0, 0]]])
+                return (A[0, 0]*A[1, 1] - A[0, 1]*A[1, 0])*(u - J00) + Jd @ (adj @ g0)
+
+            scale = max(1.0, np.max(np.abs(J)))
+            us = np.array([-2.0, -1.0, 1.0, 2.0]) * scale
+            cands = []
+            for u in np.roots(np.polyfit(us, [cubic(u) for u in us], 3)):
+                if abs(u.imag) > 1e-8*max(1.0, abs(u.real)) or u.real <= 1e-6*scale:
+                    continue
+                try:
+                    cands.append(-np.linalg.solve(Gm - u.real*np.eye(2), g0))
+                except np.linalg.LinAlgError:
+                    pass
+            if len(cands) == 0:
+                raise RuntimeError(f"No accretion-branch (saddle) solution through the critical point r={np.exp(x)}")
+            if len(cands) > 1 and s_hint is not None:
+                cands.sort(key=lambda c: np.linalg.norm(np.arcsinh(c) - np.arcsinh(s_hint)))
+            return cands[0]
+
+        def _legacy_jump_solution(ellin):
+            a2, a3, a4, a5, a6 = 0.2, 0.3, 0.6, 1.0, 0.875
+            b21 = 0.2
+            b31, b32 = 0.075, 0.225
+            b41, b42, b43 = 0.3, -0.9, 1.2
+            b51, b52, b53, b54 = -11.0/54.0, 2.5, -70.0/27.0, 35.0/27.0
+            b61, b62, b63, b64, b65 = 1631.0/55296.0, 175.0/512.0, 575.0/13824.0, 44275.0/110592.0, 253.0/4096.0
+            k1c, k3c, k4c, k6c = 37.0/378.0, 250.0/621.0, 125.0/594.0, 512.0/1771.0
+            dc1 = k1c - 2825.0/27648.0
+            dc3 = k3c - 18575.0/48384.0
+            dc4 = k4c - 13525.0/55296.0
+            dc5 = -277.0/14336.0
+            dc6 = k6c - 0.25
+
+            def _RK(x, y, dydx, hstep):
+                k1 = hstep * np.array(dydx)
+                def d(xx, yy):
+                    return np.array(_compute_derivatives_N3(np.exp(xx), np.exp(yy[0]), np.exp(yy[1]), ellin))
+                k2 = hstep * d(x + a2*hstep, y + b21*k1)
+                k3 = hstep * d(x + a3*hstep, y + b31*k1 + b32*k2)
+                k4 = hstep * d(x + a4*hstep, y + b41*k1 + b42*k2 + b43*k3)
+                k5 = hstep * d(x + a5*hstep, y + b51*k1 + b52*k2 + b53*k3 + b54*k4)
+                k6 = hstep * d(x + a6*hstep, y + b61*k1 + b62*k2 + b63*k3 + b64*k4 + b65*k5)
+                return (k1c*k1 + k3c*k3 + k4c*k4 + k6c*k6,
+                        dc1*k1 + dc3*k3 + dc4*k4 + dc5*k5 + dc6*k6)
+
+            def polint(xarr, yarr, x):
+                n = len(xarr)
+                carr, darr = yarr.copy(), yarr.copy()
+                ns = int(np.argmin(abs(xarr-x)))
+                y = yarr[ns]
+                for m in range(1, n):
+                    for i in range(n-m):
+                        ho = xarr[i] - x
+                        hp = xarr[i+m] - x
+                        w = carr[i+1] - darr[i]
+                        den = ho - hp
+                        if den == 0:
+                            raise ValueError('failure in polint')
+                        den = w/den
+                        darr[i] = hp*den
+                        carr[i] = ho*den
+                    if 2*ns < (n-m):
+                        dy = carr[ns]
+                    else:
+                        dy = darr[ns-1]
+                        ns = ns-1
+                    y = y + dy
+                return y
+
+            def crossonic(ii, step, r_arr, W_arr, S_arr):
+                x_right = np.log(r_arr[ii-2:ii])
+                y0_right = np.log(np.array(W_arr[ii-2:ii]))
+                y1_right = np.log(np.array(S_arr[ii-2:ii]))
+                x_new = np.log(r_arr[ii] * np.exp(step))
+                if sonic_interp == 'polint' and len(x_right) >= 3:
+                    y0_new = polint(x_right, y0_right, x_new)
+                    y1_new = polint(x_right, y1_right, x_new)
+                else:
+                    y0_new = np.polyval(np.polyfit(x_right, y0_right, 1), x_new)
+                    y1_new = np.polyval(np.polyfit(x_right, y1_right, 1), x_new)
+                y0_new = y0_right[-1] + np.clip(y0_new - y0_right[-1], -max_log_jump, max_log_jump)
+                y1_new = y1_right[-1] + np.clip(y1_new - y1_right[-1], -max_log_jump, max_log_jump)
+                return np.exp(x_new), np.exp(y0_new), np.exp(y1_new)
+
+            r, Wtp, Sigma = r_range[0], np.exp(y_out[0]), np.exp(y_out[1])
+            r_arr, W_arr, S_arr = [], [], []
+            hstep = -drstep_range[0]
+            ii, ind_transonic = 0, None
+            prev_vr2cs = None
+            failed = None
+            while r > r_range[1]:
+                if (not np.isfinite(Wtp)) or (not np.isfinite(Sigma)) or Wtp <= 0.0 or Sigma <= 0.0:
+                    failed = 'invalid Wtp/Sigma'
+                    break
+                x, y = np.log(r), np.log(np.array([Wtp, Sigma]))
                 dydx = _compute_derivatives_N3(r, Wtp, Sigma, ellin)
-
-                y_new, y_err = _RK4_N3(x, y, dydx, hstep, ellin)
-
+                y_new, y_err = _RK(x, y, dydx, hstep)
                 errmax = np.max(abs(y_err)) / 1e-6
                 while errmax > 1.0:
                     htemp = 0.9 * hstep * errmax**(-0.25) / 10.
                     htemp = np.sign(hstep) * max(abs(htemp), 0.1 * abs(hstep))
                     if abs(hstep) < drstep_range[0]:
-                        if flag_transonic:
-                            transonic_failed = True
-                            if self.verbose:
-                                print("   hstep underflow after sonic point", r)
-                            break
-                        print("   hstep underflow", r)
-                        hstep = - drstep_range[0]
-                        raise RuntimeError("hstep underflow")
+                        failed = 'hstep underflow'
+                        break
                     hstep = htemp
-                    y_new, y_err = _RK4_N3(x, y, dydx, hstep, ellin)
+                    y_new, y_err = _RK(x, y, dydx, hstep)
                     errmax = np.max(abs(y_err)) / 1e-6
-                
-                if errmax > 1.89e-4:
-                    htemp = 0.9 * hstep * errmax**(-0.20)
-                else:
-                    htemp = 5.0 * hstep
+                if failed:
+                    break
+                htemp = 0.9 * hstep * errmax**(-0.20) if errmax > 1.89e-4 else 5.0 * hstep
                 if abs(htemp) > drstep_range[1]:
                     htemp = - drstep_range[1]
-
-                #print(ii, r, Sigma, Wtp, hstep, y_new/hstep)
-                
-                r_int_arr.append(r)
-                Wtp_int_arr.append(Wtp)
-                Sigma_int_arr.append(Sigma)
-                dydx_int_arr.append(y_new/hstep)
-
-                OmgK, ellK, height, Wgp, Wrp, Tc, rho, beta, \
-                gam1, gam3, kappa, Qrad, Teff, tau, ell, vr, aleff, factor = _compute_quantities_N3(r, Wtp, Sigma, ellin, Rg)
-
-                vr = mdot / (2.0 * np.pi * r * Sigma)
-                cs = np.sqrt(Wtp / Sigma)
-                vr2cs = vr / cs / factor
-                vr2cs_int_arr.append(vr2cs)
-
-                height_int_arr.append(height)
-                vr_int_arr.append(vr)
-                Tc_int_arr.append(Tc)
-                rho_int_arr.append(rho)
-                Teff_int_arr.append(Teff)
-                OmgK_int_arr.append(OmgK)
-                Omg_int_arr.append(ell/r/r)
-
-                if (0.97 < vr2cs < 1.03) or (prev_vr2cs is not None and prev_vr2cs < 1.0 <= vr2cs):
+                q = _compute_quantities_N3(r, Wtp, Sigma, ellin, Rg)
+                vr2cs = (mdot / (2.0 * np.pi * r * Sigma)) / np.sqrt(Wtp / Sigma) / q[17]
+                r_arr.append(r); W_arr.append(Wtp); S_arr.append(Sigma)
+                if ind_transonic is None and ((0.97 < vr2cs < 1.03) or (prev_vr2cs is not None and prev_vr2cs < 1.0 <= vr2cs)):
                     ind_transonic = ii
-                    flag_transonic = True
-                    r, Wtp, Sigma = crossonic(ii, sonic_step, r_int_arr, Wtp_int_arr, Sigma_int_arr)
-                    #r = r * np.exp(-5e-2)
-                    if self.verbose: print('Transonic!', r, vr2cs)
-                    #htemp = - drstep_range[0] # add
+                    r, Wtp, Sigma = crossonic(ii, sonic_step, r_arr, W_arr, S_arr)
                 else:
                     r = r * np.exp(hstep)
                     Wtp, Sigma = Wtp*np.exp(y_new[0]), Sigma*np.exp(y_new[1])
-                
                 prev_vr2cs = vr2cs
                 hstep = htemp
                 ii += 1
                 if r * np.exp(hstep) < r_range[1]:
                     hstep = np.log(r_range[1]/r)
-
-            ###flag_transonic = True
-            if flag_transonic:
-                n_transonic += 1
-                self.r_transonic = r_int_arr[ind_transonic]
-                ddf0 = abs((dydx_int_arr[ind_transonic+1][0] - dydx_int_arr[ind_transonic][0]) / (r_int_arr[ind_transonic+1] - r_int_arr[ind_transonic]))
-                ddf1 = abs((dydx_int_arr[ind_transonic+1][1] - dydx_int_arr[ind_transonic][1]) / (r_int_arr[ind_transonic+1] - r_int_arr[ind_transonic]))
-                ddf = np.nanmin([ddf0, ddf1])
-                if self.verbose: print(ddf)
-                if True: 
-                    os.makedirs('./tmp', exist_ok=True)
-                    np.savetxt(f'./tmp/{n_transonic}.npy', np.stack([r_int_arr, Teff_int_arr]))
-                if transonic_failed:
-                    if (ellin_range[1] - ellin_range[0]) > 1.0e-8:
-                        ellin_range[1] = ellin
-                        flag_transonic = False
-                        if self.verbose:
-                            print(f"Rejecting ellin={ellin}; post-sonic integration failed. New range={ellin_range}")
-                    else:
-                        raise RuntimeError(f"hstep underflow after sonic point and ellin_range is exhausted: {ellin_range}")
-                elif n_transonic < shoot_max_iter and ind_transonic + 1 < len(dydx_int_arr):
-                    if (ddf > sonic_ddf_threshold) and (ellin_range[1] - ellin_range[0] > 1.0e-6):
-                        ellin_range[1] = ellin
-                        flag_transonic = False
-            else:
-                if self.verbose: print("No transonic")
-                if (ellin_range[1] - ellin_range[0]) > 1.0e-6:
-                    ellin_range[0] = ellin
+            if ind_transonic is None:
+                raise RuntimeError(f"Backup (jump) solver found no sonic crossing above r={r_range[1]} for ellin={ellin}")
+            if failed and self.verbose:
+                print(f'   backup solver stopped after the sonic point: {failed} at r={r}')
+            r_arr, W_arr, S_arr = np.array(r_arr), np.array(W_arr), np.array(S_arr)
+            r_sonic = r_arr[ind_transonic]
+            keep = np.ones(len(r_arr), dtype=bool)
+            keep[ind_transonic] = False          # drop the row the solution was extrapolated from
+            # thin the output: the explicit steps are tiny for thin (stiff) disks
+            lr = np.log(r_arr)
+            last = lr[0]
+            for k in range(1, len(r_arr)):
+                if abs(lr[k] - last) < 0.2 * drstep_range[1] and keep[k] and k != len(r_arr) - 1 and abs(k - ind_transonic) > 3:
+                    keep[k] = False
                 else:
-                    if self.verbose: print("Bad Initial ellin, no solution found.")
-                    raise RuntimeError(f"No sonic crossing found before r={r_range[1]} after exhausting ellin_range={ellin_range}")
-        
-        
-        self.slim_lin = ellin
-        quantities = np.zeros((len(r_int_arr), 12))
+                    last = lr[k]
+            return r_sonic, np.log(r_arr[keep]), np.log(np.stack([W_arr[keep], S_arr[keep]], axis=1))
+
+        r_range = self.solv_slim_args.get('r_range', [1e4, 3])
+        ellin_range = list(self.solv_slim_args.get('ellin_range', [3.0, 4.5]))
+        drstep_range = self.solv_slim_args.get('drstep_range', [1e-12, 1e-3])
+        shoot_hstep_max = self.solv_slim_args.get('shoot_hstep_max', 0.05)
+        shoot_tol = self.solv_slim_args.get('shoot_tol', 1e-8)
+        rk_tol = self.solv_slim_args.get('rk_tol', 1e-8)
+        ellin_tol = self.solv_slim_args.get('ellin_tol', 1e-6)
+        d_fine = self.solv_slim_args.get('sonic_d_stop_fine', 1e-3)
+        ellin_tol_fine = self.solv_slim_args.get('ellin_tol_fine', 1e-10)
+        sonic_search_dx = self.solv_slim_args.get('sonic_search_dx', 2e-2)
+        d_stop_search = self.solv_slim_args.get('sonic_d_stop', 1e-2)
+        d_join = self.solv_slim_args.get('sonic_d_join', 0.15)
+        x_offset = self.solv_slim_args.get('sonic_offset', 1e-4)
+        max_steps = self.solv_slim_args.get('max_steps', 400000)
+        output_stride = self.solv_slim_args.get('slim_output_stride', 1)
+        r_search_floor = self.solv_slim_args.get('r_search_floor', 2.3)
+        sonic_step = self.solv_slim_args.get('sonic_step', -2e-2)
+        sonic_interp = self.solv_slim_args.get('sonic_interp', 'polint')
+        max_log_jump = self.solv_slim_args.get('sonic_max_log_jump', 2.0)
+
+        Sigma0, T0, Wtp0 = _compute_SSD_quant(r_range[0], Rg)
+        r_o = r_range[0]
+        ellK_out = r_o**2 / (np.sqrt(r_o) * (r_o - 2.0))
+        W_cap = (ellK_out - (max(ellin_range) + 5.0)) * mdot / (2.0 * np.pi * alpha * r_o**2) * (1.0 - 1e-3)
+        if W_cap > 0.0:
+            Wtp0 = min(Wtp0, W_cap)
+        x_out = np.log(r_range[0])
+        y_out = np.log(np.array([Wtp0, Sigma0]))
+        if self.verbose:
+            quant0 = _compute_quantities_N3(r_range[0], Wtp0, Sigma0, np.mean(ellin_range), Rg)
+            print('Initial Sigma0, T0, Wtp0 = ', Sigma0, T0, Wtp0)
+            print('ell/ellK=', quant0[14]/quant0[1], 'height/r=', quant0[2])
+            print('Tc=', quant0[5], 'rho=', quant0[6], 'beta=', quant0[7], 'kappa=', quant0[10], 'tau=', quant0[13])
+            # consistency between the regular form used here and _compute_derivatives_N3
+            _xt, _yt = np.log(0.5*r_range[0]), y_out
+            _d1 = _compute_derivatives_N3(np.exp(_xt), np.exp(_yt[0]), np.exp(_yt[1]), np.mean(ellin_range))
+            _d2 = _rhs(_xt, _yt, np.mean(ellin_range))[0]
+            print('derivative consistency check (should be ~0):', np.max(np.abs(np.array(_d1) - _d2)))
+
+        # ---- 1) bracket and bisect on (crossing vs non-crossing) -----------------------------------------
+        def _shoot(ellin, r_min, d_stop=None):
+            return _integrate(x_out, y_out, ellin, np.log(r_min), shoot_tol, shoot_hstep_max, 1e-6,
+                              d_stop=d_stop_search if d_stop is None else d_stop)
+
+        def _reaches_sonic(ellin, r_min, d_stop=None):
+            status = _shoot(ellin, r_min, d_stop)[0]
+            if status == 'fail':
+                raise RuntimeError(f"Slim-disk integration failed while shooting with ellin={ellin}")
+            return status == 'crit'
+
+        def _find_ellin(r_min):
+            lo, hi = ellin_range
+            n_expand = 0
+            while not _reaches_sonic(hi, r_min):      # hi must reach the critical surface
+                lo, hi = hi, hi + 0.5
+                n_expand += 1
+                if n_expand > 8:
+                    raise RuntimeError(f"No transonic crossing found above r={r_min} for ellin up to {hi}")
+            n_expand = 0
+            while _reaches_sonic(lo, r_min):      # lo must not reach it
+                hi, lo = lo, lo - 0.5
+                n_expand += 1
+                if n_expand > 8:
+                    raise RuntimeError("No subsonic (non-crossing) solution found for small ellin")
+            while hi - lo > ellin_tol:
+                mid = 0.5 * (lo + hi)
+                if _reaches_sonic(mid, r_min):
+                    hi = mid
+                else:
+                    lo = mid
+            return lo, hi
+
+        r_search = r_range[1]
+        ell_lo, ell_hi = _find_ellin(r_search)
+        if _shoot(ell_lo, r_search)[0] == 'end':
+            # even the largest non-crossing trial reaches r_in without a turning point: the sonic point may be inside r_in
+            if self.verbose: print(f'Sonic point may lie inside r={r_search}; repeating the search down to r={r_search_floor}')
+            r_search = r_search_floor
+            ell_lo, ell_hi = _find_ellin(r_search)
+        if self.verbose: print(f'Bisection: ellin in [{ell_lo}, {ell_hi}]')
+
+        lo, hi = ell_lo, ell_hi
+        pad = max(hi - lo, 1e-8)
+        for _ in range(30):
+            if _reaches_sonic(hi, r_search, d_fine):
+                break
+            lo, hi, pad = hi, hi + pad, 2*pad
+        else:
+            raise RuntimeError("Could not bracket the eigenvalue ellin from above")
+        pad = max(hi - lo, 1e-8)
+        for _ in range(30):
+            if not _reaches_sonic(lo, r_search, d_fine):
+                break
+            hi, lo, pad = lo, lo - pad, 2*pad
+        else:
+            raise RuntimeError("Could not bracket the eigenvalue ellin from below")
+        while hi - lo > ellin_tol_fine:
+            mid = 0.5 * (lo + hi)
+            if _reaches_sonic(mid, r_search, d_fine):
+                hi = mid
+            else:
+                lo = mid
+        ellin = hi
+        _, xs0, ys0, Ds0 = _shoot(ellin, r_search, d_fine)
+        x_last = xs0[-1]
+        ij = np.where(Ds0 < d_join)[0][0]
+        x_join, y_join = xs0[ij], ys0[ij]
+        if self.verbose: print(f'Refined ellin={ellin:.12f} (bracket width {hi-lo:.1e}); trajectory reaches D={Ds0[-1]:.2e} at r={np.exp(x_last):.6f}')
+
+        ij = np.where(Ds0 < d_join)[0][0]
+        x_join, y_join = xs0[ij], ys0[ij]
+        i_fit = np.arange(max(ij-20, 0), ij+1)
+        _p = np.polyfit(xs0[i_fit], Ds0[i_fit], 1)
+        xc0 = min(-_p[1] / _p[0], xs0[-1])
+        cache = {'y_crit': ys0[ij].copy(), 's': None, 'outer': {}}
+        s_hint0 = _rhs(x_join, y_join, ellin)[0]
+        found_saddle = False
+        dx_try = 1e-4
+        for _ in range(40):
+            try:
+                y_try = _critical_point_y(xc0, ellin, cache['y_crit'])
+                cache['s'] = _critical_slopes(xc0, y_try, ellin, s_hint0)
+                cache['y_crit'] = y_try
+                found_saddle = True
+                break
+            except (RuntimeError, ValueError, FloatingPointError):
+                xc0 -= dx_try
+                dx_try *= 1.5
+
+        def _offset(xc, s):
+            # distance from the critical point at which the integration starts (small when the slopes are steep)
+            return min(x_offset, 1e-3 / max(1.0, np.max(np.abs(s))), 1e-2 * (x_join - xc))
+
+        def _outer_at_join(ell):
+            key = float(ell)
+            if key not in cache['outer']:
+                st, xo, yo, _ = _integrate(x_out, y_out, ell, x_join, rk_tol, shoot_hstep_max, 1e-6)
+                cache['outer'][key] = yo[-1].copy() if st == 'end' else np.full(2, np.nan)
+            return cache['outer'][key]
+
+        def _separatrix(xc, ell):
+            yc = _critical_point_y(xc, ell, cache['y_crit'])
+            s = _critical_slopes(xc, yc, ell, cache['s'])
+            cache['y_crit'], cache['s'] = yc, s
+            return yc, s
+
+        def _mismatch(p):
+            xc, ell = p
+            try:
+                yc, s = _separatrix(xc, ell)
+                off = _offset(xc, s)
+                st, xm, ym, _ = _integrate(xc + off, yc + s*off, ell, x_join, rk_tol, shoot_hstep_max, 1e-6)
+            except (RuntimeError, ValueError, FloatingPointError):
+                return np.full(2, 1e3)
+            if st != 'end':
+                return np.full(2, 1e3)
+            return ym[-1] - _outer_at_join(ell)
+
+        sol_ok = False
+        if found_saddle:
+            sol = opt.root(_mismatch, [xc0, ellin], method='hybr', options=dict(xtol=1e-11, eps=1e-7, maxfev=int(self.solv_slim_args.get('bvp_max_nfev', 60))))
+            sol_ok = bool(np.all(np.isfinite(sol.fun)) and np.max(np.abs(sol.fun)) < 1e-6 and sol.x[0] < x_join)
+        if sol_ok:
+            x_c, ellin = sol.x
+            y_c, s_c = _separatrix(x_c, ellin)
+            mismatch = float(np.max(np.abs(sol.fun)))
+            self.r_transonic = np.exp(x_c)
+            self.slim_backup_used = False
+            if self.verbose:
+                print(f'Transonic solution: ellin={ellin:.10f}, r_c={self.r_transonic:.6f}, Wtp_c={np.exp(y_c[0]):.6g}, '
+                      f'Sigma_c={np.exp(y_c[1]):.6g}, slopes={s_c}, residual={mismatch:.2e}')
+        else:
+            x_c, y_c, s_c = xs0[-1], ys0[-1].copy(), None
+            mismatch = np.nan
+            self.slim_backup_used = True
+            if self.verbose:
+                print(f'Slim disk: no saddle-type sonic point for logmdot={self.logmdot}, M={MBH:.3g}; using the backup '
+                      f'(sonic-jump) solution with ellin={ellin:.8f}.')
+
+        hmax_out = drstep_range[1]
+        r_inner_end = r_range[1]
+        if not self.slim_backup_used:
+            st_a, x_a, y_a, _ = _integrate(x_out, y_out, ellin, x_join, rk_tol, hmax_out, 1e-6, sample_dx=hmax_out)
+            if st_a != 'end':
+                raise RuntimeError('Outer slim-disk integration did not reach the join radius')
+            off = _offset(x_c, s_c)
+            st_b, x_b, y_b, _ = _integrate(x_c + off, y_c + s_c*off, ellin, x_join, rk_tol, hmax_out, 1e-6, sample_dx=hmax_out)
+            if self.r_transonic > r_inner_end * (1 + 2*off):
+                st_c, x_c_in, y_c_in, _ = _integrate(x_c - off, y_c - s_c*off, ellin, np.log(r_inner_end),
+                                                     rk_tol, hmax_out, 1e-7, subsonic=False, sample_dx=hmax_out)
+                if st_c == 'fail' and self.verbose:
+                    print(f'   inner (supersonic) integration stopped early at r={np.exp(x_c_in[-1])}')
+            else:
+                x_c_in, y_c_in = np.zeros(0), np.zeros((0, 2))
+            # outer branch, sonic-to-join connection, sonic point, inner branch (ordered outside -> inside)
+            x_all = np.concatenate([x_a, x_b[::-1][1:], [x_c], x_c_in])
+            y_all = np.concatenate([y_a, y_b[::-1][1:], [y_c], y_c_in])
+        else:
+            r_sonic_bk, x_all, y_all = _legacy_jump_solution(ellin)
+            self.r_transonic = r_sonic_bk
+            x_c = np.log(r_sonic_bk)
+        keep = np.exp(x_all) >= r_range[1] * (1 - 1e-12)
+        x_all, y_all = x_all[keep], y_all[keep]
+        i_sonic = int(np.argmin(np.abs(x_all - x_c)))
+
+        n_all = len(x_all)
+        quantities = np.zeros((n_all, 12))
         # r, Sigma, W, dydx[0], dydx[1], height, vr, Tc, rho, Teff, OmgK, Omg
-        self.r_in_slim =  min(r_int_arr)
+        for j in range(n_all):
+            r, W, Sigma = np.exp(x_all[j]), np.exp(y_all[j, 0]), np.exp(y_all[j, 1])
+            OmgK, ellK, height, Wgp, Wrp, Tc, rho, beta, \
+                gam1, gam3, kappa, Qrad, Teff, tau, ell, vr, aleff, factor = _compute_quantities_N3(r, W, Sigma, ellin, Rg)
+            if j == i_sonic and s_c is not None:
+                dydx0, dydx1 = s_c
+            else:
+                dydx0, dydx1 = _compute_derivatives_N3(r, W, Sigma, ellin)
+            quantities[n_all - 1 - j, :] = r, Sigma, W, dydx0, dydx1, height, vr, Tc, rho, Teff, OmgK, ell/r/r
 
-        for i in range(len(r_int_arr)):
-            ii = - i - 1
-            r, Sigma, W, dydx0, dydx1, height, vr, Tc, rho, Teff, OmgK, Omg = r_int_arr[ii], Sigma_int_arr[ii],  Wtp_int_arr[ii], \
-                                                                                dydx_int_arr[ii][0], dydx_int_arr[ii][1], height_int_arr[ii],\
-                                                                                vr_int_arr[ii], Tc_int_arr[ii], rho_int_arr[ii],\
-                                                                                Teff_int_arr[ii], OmgK_int_arr[ii], Omg_int_arr[ii]
-            quantities[i, :] = r, Sigma, W, dydx0, dydx1, height, vr, Tc, rho, Teff, OmgK, Omg
-        
-        mask_sonic = np.isclose(quantities[:, 0], self.r_transonic, rtol=0, atol=1e-8)
+        self.slim_lin = ellin
+        self.r_in_slim = quantities[0, 0]
+        self.slim_transonic = dict(ellin=ellin, r_c=self.r_transonic, Wtp_c=np.exp(y_c[0]), Sigma_c=np.exp(y_c[1]),
+                                   slope_c=s_c, ellin_bisect=(ell_lo, ell_hi), join_residual=mismatch)
 
-        quantities = pd.DataFrame(quantities[~mask_sonic, :], columns=['r', 'Sigma', 'W', 'dydx0', 'dydx1', 'height', 
+        quantities = pd.DataFrame(quantities, columns=['r', 'Sigma', 'W', 'dydx0', 'dydx1', 'height',
                                                        'vr', 'Tc', 'rho', 'Teff', 'OmgK', 'Omg'])
-        
+        if output_stride is not None and output_stride > 1 and len(quantities) > 2:
+            keep = np.zeros(len(quantities), dtype=bool)
+            keep[::int(output_stride)] = True
+            keep[0] = True
+            keep[-1] = True
+            keep[np.argmin(np.abs(quantities['r'].values - self.r_transonic))] = True
+            quantities = quantities.iloc[keep].reset_index(drop=True)
 
         if self.verbose:
-            print(f'Slim disk solution computed from r={r_range[0]} to r={r_range[1]} (Rg) successfully.')
+            print(f'Slim disk solution computed from r={r_range[0]} to r={quantities["r"].min()} (Rg) successfully.')
             print(f'Slim disk quantities: r, Sigma, W, dydx0, dydx1, height, vr, Tc, rho, Teff, OmgK, Omg')
         return quantities
     
     def _compute_slimdisk_temperature4(self, radius):
         if self.method != 'Slim':
             raise ValueError("The method is not set to 'Slim'.")
-        #if radius <= self.r_in_slim:
-        #    return self._compute_NT_temperature4(radius)
         else:
             r_grid = self.slim_quantities['r'].values
             Teff_grid = (self.slim_quantities['Teff'].values)**4
             #Q_rad = self.slim_quantities['Q_rad'].values
             Teff = interpolate.UnivariateSpline(r_grid, Teff_grid, k=1, s=0)
-            return Teff(radius)
+            T4 = Teff(radius)
+            r_max = r_grid[-1]
+            if np.any(np.asarray(radius) > r_max):
+                slope = np.log(Teff_grid[-1] / np.interp(r_max * np.exp(-0.5), r_grid, Teff_grid)) / 0.5    # d ln T^4 / d ln r (< 0)
+                T4 = np.where(np.asarray(radius) > r_max, Teff_grid[-1] * (np.asarray(radius) / r_max)**slope, T4)
+            return T4
 
     def _compute_disk_temperature4(self, radius, if_for_corona=False):
         if radius < self.r_in:
@@ -1130,11 +1344,21 @@ class agnsed:
         if if_for_corona:
             return Temp4
         
-        if self.if_reprocessing:
+        if self.if_reprocessing and self._has_hot_corona() and radius >= self.r_hot:
+            # Reprocessing: hot-corona X-rays absorbed by the disc heat it (a physical temperature change).
             Temp4 = Temp4 + (self._compute_reprocessed_flux_r(radius)/const.sigma_sb).cgs.value
                 
         return Temp4
     
+    def _compute_disk_T4_fout(self, radius):
+        if not self._has_hot_corona():
+            return 1.0
+        if not self.if_reprocessing:
+            return 1.0 - self._compute_corona_covering_factor(radius)
+        else:
+            cf = self._compute_corona_covering_factor(radius)
+            return 1.0 - cf * self._compute_disk_temperature4(radius, True) / self._compute_disk_temperature4(radius)
+        
     def _compute_disk_fcol(self, Temp):
         """
         -- taken from relagn --
@@ -1168,6 +1392,10 @@ class agnsed:
         
         return fcol_d
 
+    """
+    Compute the outer disk component
+    """
+        
     def _disk_blackbody_emission_r(self, radius):
         Temp = self._compute_disk_temperature4(radius) ** (1/4.) # no unit, unit: K
         
@@ -1181,7 +1409,9 @@ class agnsed:
 
         Blackbody_emis = bb_func(self.nu_arr).to(u.erg / (u.cm**2 * u.s * u.Hz * u.sr)) * u.sr
 
-        return Blackbody_emis
+        # diluted (colour-corrected) blackbody: F_nu = pi B_nu(fcol*Teff) / fcol^4, so that the annulus still emits
+        # sigma*Teff^4 (energy conserving). No effect when fcol = 1 (colortemp_correct=1, as used for the qsosed grid).
+        return Blackbody_emis / fcol_r**4
     
     def _disk_blackbody_emission_total(self, logr_in, logr_out):
         """
@@ -1201,7 +1431,7 @@ class agnsed:
             drbin = rbin_out - rbin_in
             rbin_cent = (rbin_out + rbin_in) / 2.
             
-            flux_at_r = self._disk_blackbody_emission_r(rbin_cent) # unit: erg/(cm^2 s Hz)
+            flux_at_r = self._disk_blackbody_emission_r(rbin_cent) * self._compute_disk_T4_fout(rbin_cent) # unit: erg/(cm^2 s Hz)
             flux_annular_r = 2 * np.pi * (2 * np.pi * self.Rg**2 * rbin_cent * drbin * flux_at_r).to(u.erg / u.s / u.Hz).value # unit: erg/s/Hz
             flux_annular_r[~np.isfinite(flux_annular_r)] = 0 # set inf or nan to zero
             total_disk_flux += flux_annular_r
@@ -1217,7 +1447,8 @@ class agnsed:
         r_in and r_out are in units of Rg
         """
         constant = 4 * np.pi * self.Rg ** 2 * const.sigma_sb 
-        disk_luminosity = (constant * integrate.quad(lambda r: r * self._compute_disk_temperature4(r), r_in, r_out)[0] * u.K**4).to(u.erg / u.s)
+        disk_luminosity = (constant * integrate.quad(lambda r: r * self._compute_disk_temperature4(r)*self._compute_disk_T4_fout(r), \
+            r_in, r_out)[0] * u.K**4).to(u.erg / u.s)
         return disk_luminosity
 
     def _disk_NT_blackbody_luminosity(self, r_in, r_out):
@@ -1276,7 +1507,7 @@ class agnsed:
 
             # scale the compton flux to the disk flux at r
             flux_at_r_int = integrate.trapezoid(flux_at_r, self.nu_arr) # integrate
-            disk_flux_at_r = const.sigma_sb * self._compute_disk_temperature4(rbin_cent) * u.K**4 # erg/s/cm^2
+            disk_flux_at_r = const.sigma_sb * self._compute_disk_temperature4(rbin_cent) * self._compute_disk_T4_fout(rbin_cent) * u.K**4 # erg/s/cm^2
             ratio = (disk_flux_at_r / flux_at_r_int).cgs # ratio of disk flux to compton flux at rbin_cent
             wc_flux_at_r = flux_at_r * ratio # scale the compton flux to the disk flux
 
@@ -1293,7 +1524,8 @@ class agnsed:
         r_in and r_out are in units of Rg
         """
         constant = 4 * np.pi * self.Rg ** 2 * const.sigma_sb 
-        warm_compton_luminosity = (constant * integrate.quad(lambda r: r * self._compute_disk_temperature4(r), r_in, r_out)[0] * u.K**4).to(u.erg / u.s)
+        warm_compton_luminosity = (constant * integrate.quad(lambda r: r * self._compute_disk_temperature4(r)*self._compute_disk_T4_fout(r), \
+            r_in, r_out)[0] * u.K**4).to(u.erg / u.s)
         return warm_compton_luminosity
     
     def get_warm_component_intrinsic(self, logr_in=None, logr_out=None):
@@ -1319,7 +1551,10 @@ class agnsed:
     """
     Compute the hot compton component
     """
-
+    def _has_hot_corona(self):
+        # False during __init__ before the corona is set up, and when r_hot <= r_in (no hot spectrum is produced)
+        return (getattr(self, 'L_corona_seed', None) is not None) and (self.r_hot > self.r_in)
+    
     def _hot_compton_luminosity(self):
         return self.L_corona_dissipated + self.L_corona_seed
 
@@ -1370,7 +1605,11 @@ class agnsed:
                
         hot_compton_spectrum_tmp = self._hot_compton_emission_total(logr_in, logr_out)
         hot_compton_spectrum_integrated = integrate.trapezoid(hot_compton_spectrum_tmp.value, self.nu_arr.value) 
-        hot_compton_luminosity = self._hot_compton_luminosity() # hot corona is spherical (lampost model) in SSD
+        if self.if_reprocessing:
+            """Hot Compton luminosity that leaves the system: dissipated + seed - the part reprocessed by the disc."""
+            hot_compton_luminosity = self._hot_compton_luminosity() - self._reprocessed_luminosity()
+        else:
+            hot_compton_luminosity = self._hot_compton_luminosity() # hot corona is spherical (lampost model) in SSD
         ratio = hot_compton_luminosity.value / hot_compton_spectrum_integrated
         hot_compton_spectrum = hot_compton_spectrum_tmp * ratio
         
